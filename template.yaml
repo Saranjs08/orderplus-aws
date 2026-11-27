@@ -1,0 +1,230 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  OrderPulse - Serverless E-Commerce Order & Payment Webhook Processor
+  (v2 Well-Architected Reliability Remediation: SQS + DLQ + Idempotency + CloudWatch Alarm)
+
+Globals:
+  Function:
+    Timeout: 15
+    MemorySize: 256
+    Runtime: python3.12
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref OrderEventsTable
+        BUCKET_NAME: !Ref ReceiptsBucket
+
+Resources:
+  # ========================================================
+  # Amazon S3 - Order Receipt & Payload Storage
+  # ========================================================
+  ReceiptsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "orderpulse-receipts-${AWS::AccountId}-${AWS::Region}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ========================================================
+  # Amazon DynamoDB - Order Events Table (Idempotent Key: event_id)
+  # ========================================================
+  OrderEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: OrderEvents
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: event_id
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: event_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ========================================================
+  # Amazon SQS - Decoupled Ingestion Queue & Dead-Letter Queue
+  # ========================================================
+  OrderEventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: OrderEventsDLQ
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  OrderEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: OrderEventsQueue
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrderEventsDLQ.Arn
+        maxReceiveCount: 3
+
+  # ========================================================
+  # Amazon CloudWatch - DLQ Visibility Alarm
+  # ========================================================
+  OrderEventsDlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: OrderPulse-DLQ-NotEmpty-Alarm
+      AlarmDescription: Alerts operators whenever failed order webhook events land in OrderEventsDLQ
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrderEventsDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ========================================================
+  # Amazon API Gateway - HTTP API
+  # ========================================================
+  OrderPulseApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Name: OrderPulseHttpApi
+      CorsConfiguration:
+        AllowOrigins:
+          - '*'
+        AllowHeaders:
+          - Content-Type
+          - X-Webhook-Event-Id
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        MaxAge: 600
+
+  # ========================================================
+  # Lambda Functions (v2: Decoupled & Idempotent)
+  # ========================================================
+  IngestWebhookFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/ingest_webhook/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref OrderEventsQueue
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrderEventsTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt OrderEventsQueue.QueueName
+      Events:
+        IngestWebhook:
+          Type: HttpApi
+          Properties:
+            Path: /webhooks/orders
+            Method: post
+            ApiId: !Ref OrderPulseApi
+
+  ProcessOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/process_order/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrderEventsTable
+        - S3WritePolicy:
+            BucketName: !Sub "orderpulse-receipts-${AWS::AccountId}-${AWS::Region}"
+      Events:
+        OrderQueueTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderEventsQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  ReplayDlqFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/replay_dlq/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref OrderEventsQueue
+          DLQ_URL: !Ref OrderEventsDLQ
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt OrderEventsDLQ.QueueName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt OrderEventsQueue.QueueName
+      Events:
+        ReplayDlq:
+          Type: HttpApi
+          Properties:
+            Path: /orders/replay-dlq
+            Method: post
+            ApiId: !Ref OrderPulseApi
+
+  GetOrdersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/get_orders/
+      Handler: app.lambda_handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref OrderEventsTable
+        - S3ReadPolicy:
+            BucketName: !Sub "orderpulse-receipts-${AWS::AccountId}-${AWS::Region}"
+      Events:
+        ListOrders:
+          Type: HttpApi
+          Properties:
+            Path: /orders
+            Method: get
+            ApiId: !Ref OrderPulseApi
+        GetOrderById:
+          Type: HttpApi
+          Properties:
+            Path: /orders/{event_id}
+            Method: get
+            ApiId: !Ref OrderPulseApi
+
+Outputs:
+  HttpApiUrl:
+    Description: "HTTP API Gateway endpoint URL"
+    Value: !Sub "https://${OrderPulseApi}.execute-api.${AWS::Region}.amazonaws.com"
+  OrderEventsQueueUrl:
+    Description: "Primary SQS Queue URL"
+    Value: !Ref OrderEventsQueue
+  OrderEventsDlqUrl:
+    Description: "Dead-Letter SQS Queue URL"
+    Value: !Ref OrderEventsDLQ
+  ReceiptsBucketName:
+    Description: "S3 Bucket Name for Order Receipts"
+    Value: !Ref ReceiptsBucket
+  OrderEventsTableName:
+    Description: "DynamoDB Table Name"
+    Value: !Ref OrderEventsTable
